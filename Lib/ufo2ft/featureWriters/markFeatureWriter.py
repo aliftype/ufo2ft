@@ -868,7 +868,7 @@ class MarkFeatureWriter(BaseFeatureWriter):
                     if a.key and a.number is not None
                 )
                 marks[anchor.number - 1] = [anchor]
-                attachments[anchor.key].append(MarkToLigaPos(glyphName, marks))
+                attachments[anchor.key, None].append(MarkToLigaPos(glyphName, marks))
             self._makeContextualMarkLookup(
                 attachments,
                 context,
@@ -906,20 +906,22 @@ class MarkFeatureWriter(BaseFeatureWriter):
         ctxLkps,
         prefix="ContextualMark",
     ):
-        for anchorKey, statements in attachments.items():
+        for (anchorKey, sortKey), statements in attachments.items():
             # First make the contextual lookup
             if ";" in fullcontext:
                 before, after = fullcontext.split(";")
             else:
                 before, after = "", fullcontext
             after = after.strip()
-            if before not in ctxLkps:
-                ctxLkps[before] = ast.LookupBlock(f"{prefix}Dispatch_{len(ctxLkps)}")
+            # In mkmk, separate contexts that must run at different points.
+            key = (sortKey, before)
+            if key not in ctxLkps:
+                ctxLkps[key] = ast.LookupBlock(f"{prefix}Dispatch_{len(ctxLkps)}")
                 if before:
                     # I know it's not really a comment but this is the easiest way
                     # to get the lookup flag in there without reparsing it.
-                    ctxLkps[before].statements.append(ast.Comment(f"{before};"))
-            ctxLkp = ctxLkps[before]
+                    ctxLkps[key].statements.append(ast.Comment(f"{before};"))
+            ctxLkp = ctxLkps[key]
             ctxLkp.statements.append(ast.Comment(f"# {after}"))
 
             # Insert mark glyph names after base glyph names if not specified otherwise.
@@ -944,15 +946,30 @@ class MarkFeatureWriter(BaseFeatureWriter):
             refLkp.statements.extend(s.asAST() for s in statements)
             refLkps.append(refLkp)
 
+    def _getMkmkSortKey(self, glyphName, anchor):
+        # Find the lastKey anchor on this base that can attach the same mark.
+        lastKey = anchor.key
+        marks = anchor.markClass.glyphs.keys()
+        for other in self.context.anchorLists[glyphName]:
+            if (
+                other.key > lastKey
+                and not other.isContextual
+                and other.number is None
+                and other.markClass is not None
+                and not marks.isdisjoint(other.markClass.glyphs)
+            ):
+                lastKey = other.key
+        return lastKey
+
     def _makeMkmkFeature(self, include):
         # First make the non-contextual lookups
-        markLkps = []
+        markLkps = {}
         for anchorName, attachments in sorted(
             self.context.markToMarkAttachments.items()
         ):
             lkp = self._makeMarkToMarkLookup(anchorName, attachments, include)
             if lkp is not None:
-                markLkps.append(lkp)
+                markLkps[anchorName] = lkp
 
         ctxLkps, refLkps = self._makeAllContextualMarkLookups(
             tag="mkmk",
@@ -960,18 +977,23 @@ class MarkFeatureWriter(BaseFeatureWriter):
             prefix="ContextualMarkToMark",
         )
 
-        ctxLkps = list(ctxLkps.values())
         if not markLkps and not ctxLkps:
             return None, []
 
         feature = ast.FeatureBlock("mkmk")
         if ctxLkps:
-            lookups = markLkps + refLkps + ctxLkps
-            for lookup in markLkps + ctxLkps:
+            # Position each mark before later lookups attach other marks to it.
+            # The stable sort puts contexts after the ordinary lookups they override.
+            ordered = list(markLkps.items())
+            ordered.extend((key, lkp) for (key, _), lkp in ctxLkps.items())
+            ordered.sort(key=lambda item: item[0])
+
+            lookups = refLkps + [lookup for _, lookup in ordered]
+            for _, lookup in ordered:
                 feature.statements.append(ast.LookupReferenceStatement(lookup))
         else:
             lookups = []
-            for lookup in markLkps:
+            for lookup in markLkps.values():
                 feature.statements.append(lookup)
 
         return feature, lookups
@@ -998,10 +1020,12 @@ class MarkFeatureWriter(BaseFeatureWriter):
         # but it gives us the best chance that more specific contexts
         # (typically longer) will take precedence over more general ones.
         for context, glyph_anchor_pair in sorted(markAnchors, key=lambda x: -len(x[0])):
-            # Group by anchor
             attachments = defaultdict(list)
             for glyphName, anchor in glyph_anchor_pair:
-                attachments[anchor.key].append(markType(glyphName, [anchor]))
+                sortKey = (
+                    self._getMkmkSortKey(glyphName, anchor) if tag == "mkmk" else None
+                )
+                attachments[anchor.key, sortKey].append(markType(glyphName, [anchor]))
 
             self._makeContextualMarkLookup(
                 attachments, context, refLkps, ctxLkps, prefix

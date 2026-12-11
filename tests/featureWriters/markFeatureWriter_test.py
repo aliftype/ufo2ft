@@ -2138,17 +2138,17 @@ class MarkFeatureWriterTest(FeatureWriterTest):
             markClass acutecomb <anchor 100 200> @mark_top;
             markClass tildecomb <anchor 100 200> @mark_top;
 
+            lookup ContextualMarkToMark_0 {
+                pos mark tildecomb
+                    <anchor 120 400> mark @mark_top;
+            } ContextualMarkToMark_0;
+
             lookup mark2mark_top {
                 @MFS_mark2mark_top = [acutecomb tildecomb];
                 lookupflag UseMarkFilteringSet @MFS_mark2mark_top;
                 pos mark tildecomb
                     <anchor 100 300> mark @mark_top;
             } mark2mark_top;
-
-            lookup ContextualMarkToMark_0 {
-                pos mark tildecomb
-                    <anchor 120 400> mark @mark_top;
-            } ContextualMarkToMark_0;
 
             lookup ContextualMarkToMarkDispatch_0 {
                 # f *
@@ -2219,6 +2219,72 @@ class MarkFeatureWriterTest(FeatureWriterTest):
                 pos f [tildecomb] @mark_top' lookup ContextualMarkToMark_0;
             } ContextualMarkToMarkDispatch_0;
             """)
+
+    @pytest.mark.parametrize("graveAnchor", ["*upper", "*top"])
+    def test_contextual_mkmk_anchors_order(self, testufo, graveAnchor):
+        # Position the acute before attaching the grave to it.
+        testufo["acutecomb"].appendAnchor({"name": "upper", "x": 100, "y": 300})
+        # The classes overlap, but the two anchors are on different base marks.
+        testufo["acutecomb"].appendAnchor({"name": "_upper", "x": 100, "y": 200})
+        grave = testufo.newGlyph("gravecomb")
+        grave.unicode = 0x0300
+        grave.appendAnchor({"name": "_upper", "x": 100, "y": 200})
+        tildecomb = testufo["tildecomb"]
+        tildecomb.appendAnchor(
+            {"name": "*top", "x": 120, "y": 400, "identifier": "*top"}
+        )
+        flag = "lookupflag UseMarkFilteringSet [tildecomb acutecomb gravecomb]; "
+        tildecomb.lib[OBJECT_LIBS_KEY] = {"*top": {"GPOS_Context": flag + "f *"}}
+
+        # The grave's contextual lookup must follow "upper" without
+        # delaying the tilde's contextual lookup.
+        grave.appendAnchor({"name": "upper", "x": 100, "y": 300})
+        grave.appendAnchor(
+            {"name": graveAnchor, "x": 100, "y": 400, "identifier": graveAnchor}
+        )
+        grave.lib[OBJECT_LIBS_KEY] = {graveAnchor: {"GPOS_Context": flag + "*"}}
+
+        writer = MarkFeatureWriter()
+        feaFile = ast.FeatureFile()
+        assert writer.write(testufo, feaFile)
+
+        # The lookups of a font are in the order of their definitions.
+        assert [
+            lookup.name
+            for lookup in feaFile.statements
+            if isinstance(lookup, ast.LookupBlock)
+        ] == [
+            "ContextualMarkToMark_0",
+            "ContextualMarkToMark_1",
+            "mark2mark_top",
+            "ContextualMarkToMarkDispatch_0",
+            "mark2mark_upper",
+            "ContextualMarkToMarkDispatch_1",
+        ]
+        assert str(feaFile.statements[-1]) == dedent("""\
+            feature mkmk {
+                lookup mark2mark_top;
+                lookup ContextualMarkToMarkDispatch_0;
+                lookup mark2mark_upper;
+                lookup ContextualMarkToMarkDispatch_1;
+            } mkmk;
+            """)
+        offsets = _shape_offsets(testufo, "f\u0303\u0301\u0300")
+        assert offsets[-2:] == [(20, 200), (20, 300)]
+
+    def test_contextual_mkmk_overlapping_classes(self, testufo):
+        # Both "top" and "top.alt" attach the acute to the tilde. The contextual
+        # anchor overrides both after f. Elsewhere "top.alt" still wins.
+        testufo.newGlyph("g").unicode = ord("g")
+        tilde = testufo["tildecomb"]
+        tilde.appendAnchor({"name": "top.alt", "x": 100, "y": 350})
+        tilde.appendAnchor({"name": "*top", "x": 120, "y": 400, "identifier": "*top"})
+        tilde.lib[OBJECT_LIBS_KEY] = {"*top": {"GPOS_Context": "f *"}}
+        testufo["acutecomb"].appendAnchor({"name": "_top.alt", "x": 100, "y": 200})
+
+        offsets = _shape_offsets(testufo, "f\u0303\u0301g\u0303\u0301")
+        assert offsets[2] == (20, 200)
+        assert offsets[5] == (0, 150)
 
     def test_contextual_anchor_no_context(self, testufo, caplog):
         a = testufo["a"]
