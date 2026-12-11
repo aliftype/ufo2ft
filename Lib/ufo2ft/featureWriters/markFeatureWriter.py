@@ -937,9 +937,11 @@ class MarkFeatureWriter(BaseFeatureWriter):
             contextual = contextual.replace("&", f"{marks}' lookup {refLkpName}")
             ctxLkp.statements.append(ast.Comment(f"pos {contextual};"))
 
-            # Then make the non-contextual lookup it references
+            # Referenced lookups do not inherit lookup flags.
             refLkp = ast.LookupBlock(refLkpName)
-            refLkp.statements = [s.asAST() for s in statements]
+            if before:
+                refLkp.statements.append(ast.Comment(f"{before};"))
+            refLkp.statements.extend(s.asAST() for s in statements)
             refLkps.append(refLkp)
 
     def _makeMkmkFeature(self, include):

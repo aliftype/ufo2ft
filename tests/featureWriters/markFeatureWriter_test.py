@@ -1,3 +1,4 @@
+import io
 import logging
 import os
 import re
@@ -5,6 +6,7 @@ from textwrap import dedent
 
 import pytest
 
+from ufo2ft import compileTTF
 from ufo2ft.constants import ANCHOR_LIB_GPOS_CONTEXT_KEY, OBJECT_LIBS_KEY
 from ufo2ft.featureCompiler import FeatureCompiler, parseLayoutFeatures
 from ufo2ft.featureWriters import ast
@@ -21,14 +23,30 @@ from . import FeatureWriterTest
 def testufo(FontClass):
     ufo = FontClass()
     ufo.newGlyph("a").appendAnchor({"name": "top", "x": 100, "y": 200})
+    ufo.newGlyph("f").unicode = ord("f")
     liga = ufo.newGlyph("f_i")
     liga.appendAnchor({"name": "top_1", "x": 100, "y": 500})
     liga.appendAnchor({"name": "top_2", "x": 600, "y": 500})
-    ufo.newGlyph("acutecomb").appendAnchor({"name": "_top", "x": 100, "y": 200})
+    acute = ufo.newGlyph("acutecomb")
+    acute.unicode = 0x0301
+    acute.appendAnchor({"name": "_top", "x": 100, "y": 200})
     accent = ufo.newGlyph("tildecomb")
+    accent.unicode = 0x0303
     accent.appendAnchor({"name": "_top", "x": 100, "y": 200})
     accent.appendAnchor({"name": "top", "x": 100, "y": 300})
     return ufo
+
+
+def _shape_offsets(ufo, text):
+    hb = pytest.importorskip("uharfbuzz")
+    stream = io.BytesIO()
+    compileTTF(ufo, featureWriters=[MarkFeatureWriter()]).save(stream)
+    font = hb.Font(hb.Face(stream.getvalue()))
+    buf = hb.Buffer()
+    buf.add_str(text)
+    buf.guess_segment_properties()
+    hb.shape(font, buf)
+    return [(pos.x_offset, pos.y_offset) for pos in buf.glyph_positions]
 
 
 @pytest.mark.parametrize(
@@ -939,6 +957,7 @@ class MarkFeatureWriterTest(FeatureWriterTest):
             } abvm_mark2base;
 
             lookup ContextualAbvm_0 {
+                lookupflag UseMarkFilteringSet [iMark-khmer];
                 pos base ka-khmer
                     <anchor 276 700> mark @mark_topright;
             } ContextualAbvm_0;
@@ -955,6 +974,7 @@ class MarkFeatureWriterTest(FeatureWriterTest):
             } blwm_mark2base;
 
             lookup ContextualBlwm_0 {
+                lookupflag UseMarkFilteringSet [ka-khmer.below];
                 pos base ka-khmer
                     <anchor 276 100> mark @mark_bottom;
             } ContextualBlwm_0;
@@ -1820,6 +1840,22 @@ class MarkFeatureWriterTest(FeatureWriterTest):
             "} ContextualMarkDispatch_2;\n"
         )
 
+        # Each referenced lookup has the lookup flag of its contextual lookup.
+        assert {
+            lookup.name: lookup.statements[0].asFea()
+            for lookup in feaFile.statements
+            if isinstance(lookup, ast.LookupBlock)
+            and lookup.name.startswith("ContextualMark_")
+            and lookup.statements[0].asFea().startswith("lookupflag")
+        } == {
+            "ContextualMark_0": "lookupflag UseMarkFilteringSet "
+            "[twodotshorizontalbelow-ar];",
+            "ContextualMark_1": "lookupflag UseMarkFilteringSet "
+            "[twodotsverticalbelow-ar];",
+            "ContextualMark_2": "lookupflag UseMarkFilteringSet "
+            "[twodotsverticalbelow-ar];",
+        }
+
     def test_contextual_anchors_no_mark_feature(self, testufo):
         a = testufo["a"]
 
@@ -2138,6 +2174,50 @@ class MarkFeatureWriterTest(FeatureWriterTest):
                 lookup mark2mark_top;
                 lookup ContextualMarkToMarkDispatch_0;
             } mkmk;
+            """)
+
+    def test_contextual_mkmk_anchors_lookupflag(self, testufo):
+        # The referenced lookup must skip the same marks as the contextual lookup.
+        grave = testufo.newGlyph("gravecomb")
+        grave.unicode = 0x0300
+        grave.appendAnchor({"name": "_top", "x": 100, "y": 200})
+        tildecomb = testufo["tildecomb"]
+        tildecomb.appendAnchor(
+            {"name": "*top", "x": 120, "y": 400, "identifier": "*top"}
+        )
+        tildecomb.lib[OBJECT_LIBS_KEY] = {
+            "*top": {
+                "GPOS_Context": "lookupflag UseMarkFilteringSet "
+                "[tildecomb acutecomb]; f * &",
+            },
+        }
+
+        writer = MarkFeatureWriter()
+        feaFile = ast.FeatureFile()
+        assert writer.write(testufo, feaFile)
+
+        # The acute attaches to the contextual anchor on the tilde across the grave.
+        offsets = _shape_offsets(testufo, "f\u0303\u0300\u0301")
+        assert offsets[-1] == (20, 200)
+
+        lookups = {
+            lookup.name: str(lookup)
+            for lookup in feaFile.statements
+            if isinstance(lookup, ast.LookupBlock)
+        }
+        assert lookups["ContextualMarkToMark_0"] == dedent("""\
+            lookup ContextualMarkToMark_0 {
+                lookupflag UseMarkFilteringSet [tildecomb acutecomb];
+                pos mark tildecomb
+                    <anchor 120 400> mark @mark_top;
+            } ContextualMarkToMark_0;
+            """)
+        assert lookups["ContextualMarkToMarkDispatch_0"] == dedent("""\
+            lookup ContextualMarkToMarkDispatch_0 {
+                lookupflag UseMarkFilteringSet [tildecomb acutecomb];
+                # f * &
+                pos f [tildecomb] @mark_top' lookup ContextualMarkToMark_0;
+            } ContextualMarkToMarkDispatch_0;
             """)
 
     def test_contextual_anchor_no_context(self, testufo, caplog):
